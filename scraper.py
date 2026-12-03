@@ -64,32 +64,78 @@ _session.mount('http://', _adapter)
 _TIMEOUT = (10, 30)
 
 
-def get_html(source, limit=10, skip=0):
-    url = 'https://pub-justice.openapi.gov.il/pub/moj/portal/rest/searchpredefinedapi/v1/SearchPredefinedApi/Reshumot/Search'
-    folder_types = {
-        'laws': "1",
-        'notifications': "2",
-        'takanot': "3"
-    }
+_URL = 'https://pub-justice.openapi.gov.il/pub/moj/portal/rest/searchpredefinedapi/v1/SearchPredefinedApi/Reshumot/Search'
+_FOLDER_TYPES = {
+    'laws': "1",
+    'notifications': "2",
+    'takanot': "3"
+}
+# This is the key used by the gov.il website currently
+_HEADERS = {'x-client-id': '149a5bad-edde-49a6-9fb9-188bd17d4788'}
 
-    # This is the key used by the gov.il website currently
-    headers = {'x-client-id': '149a5bad-edde-49a6-9fb9-188bd17d4788'}
+# The API returns at most 20 results per call whatever `limit` asks for, and
+# stops at skip=200: past that it answers TotalResults 0 (observed 2026-12-03,
+# for all three folder types). So a fetch pages with `skip`, newest first.
+PAGE_SIZE = 20
+MAX_PAGES = 10
 
+
+def get_html(source, stop_below=None):
+    """Fetch the newest booklets of one type, paging back as far as needed.
+
+    Pages are read newest first until one reaches a booklet numbered below
+    `stop_below` (the oldest number the caller can still accept), the API has
+    no more results, or MAX_PAGES is reached. With no `stop_below`, every page
+    is read. Returns the API's shape, {'Results': [...]}, newest first.
+    """
+    results = []
+    pages = 0
+    reached = stop_below is None
+    while pages < MAX_PAGES:
+        page = _fetch_page(source, skip=pages * PAGE_SIZE)
+        pages += 1
+        batch = page.get('Results') or []
+        results.extend(batch)
+        if batch and stop_below is not None and min(_booklet_num(r) for r in batch) < stop_below:
+            reached = True
+            break
+        total = page.get('TotalResults')
+        if not batch or (isinstance(total, int) and pages * PAGE_SIZE >= total):
+            reached = True
+            break
+
+    logger.info(f'{source}: read {pages} page(s), {len(results)} result(s)')
+    if not reached:
+        # Booklets at or above stop_below may sit past the last page, and no
+        # later run can reach them either. Say so rather than miss them quietly.
+        logger.warning(f'{source}: stopped at the {MAX_PAGES}-page cap before reaching '
+                       f'booklet #{stop_below}; older booklets in the lookback window were not read')
+    return {'Results': results}
+
+
+def _booklet_num(result):
+    try:
+        return int(result['Data']['BookletNum'])
+    except (KeyError, TypeError, ValueError):
+        return float('inf')
+
+
+def _fetch_page(source, skip):
     data = {
         "skip": skip,
-        "limit": str(limit),
-        "FolderType": folder_types[source]
+        "limit": str(PAGE_SIZE),
+        "FolderType": _FOLDER_TYPES[source]
     }
 
     # A transient fault is retried in the adapter; anything that survives all
     # of them raises requests.ConnectionError, which the caller turns into a
     # run_summary with status=error. Real outages still fail the run loudly.
-    res = _session.post(url, json=data, headers=headers, timeout=_TIMEOUT)
+    res = _session.post(_URL, json=data, headers=_HEADERS, timeout=_TIMEOUT)
 
     if res.status_code == 200:
-        data = _parse_body(res, source)
-        _refuse_garbled(data, source)
-        return data
+        page = _parse_body(res, source)
+        _repair_or_refuse(page, source)
+        return page
     logger.error(f"We didn't get 200 from {source}, we got {res.status_code}")
     # A plain Exception, not SystemExit: SystemExit derives from BaseException,
     # so main()'s `except Exception` would not catch it and the run would end
@@ -104,10 +150,12 @@ def _parse_body(res, source):
 
     ``res.json()`` decodes with whatever charset the Content-Type header
     declares. JSON is UTF-8 on the wire (RFC 8259), and the feed is Hebrew, so
-    a wrong charset there turns every title into mojibake: on 2026-12-02 the
-    run read UTF-8 Hebrew as Windows-1255 and posted 180 issues with garbled
-    titles. ``json.loads`` on the raw bytes detects UTF-8/16/32 itself and
-    never consults the header.
+    a wrong charset there turns every title into mojibake. Read that way, the
+    text is also lossy: Windows-1255 has no character for some UTF-8 bytes
+    (the second byte of א, ל, ם, מ and ן among them), and requests puts U+FFFD
+    in their place. That is exactly what the 2026-12-02 run posted to Jira.
+    ``json.loads`` on the raw bytes detects UTF-8/16/32 itself and never
+    consults the header, so this case is repaired before it can happen.
     """
     content_type = res.headers.get('Content-Type', '')
     if 'charset' in content_type.lower() and 'utf-8' not in content_type.lower():
@@ -116,41 +164,78 @@ def _parse_body(res, source):
     return json.loads(res.content)
 
 
-# U+05F3 HEBREW PUNCTUATION GERESH is what byte 0xD7, the lead byte of every
-# UTF-8 Hebrew letter, becomes when UTF-8 is read as Windows-1255. Mojibake of
-# Hebrew therefore has one geresh per letter and almost no real letters, while
-# genuine text has many letters and at most a few gereshes. U+FFFD is what the
-# bytes Windows-1255 leaves undefined become (the second byte of א, ל, ם, מ
-# and ן among them), and it never appears in a genuine title.
-_GERESH = '\u05f3'
-_REPLACEMENT_CHAR = '\ufffd'
+# A server can also send text that is already garbled: UTF-8 Hebrew it read as
+# Windows-1255 and re-encoded. Every Hebrew letter's lead byte, 0xD7, then
+# shows up as U+05F3 HEBREW PUNCTUATION GERESH, so garbled Hebrew has a geresh
+# per letter and almost no real letters. Genuine text has many letters and at
+# most a few gereshes.
+#
+# ftfy, the usual mojibake fixer, has no Windows-1255 codec, so the reversal is
+# done here: map each character back to its Windows-1255 byte (a C1 control
+# character back to the byte it stands for, as ftfy's "sloppy" codecs do) and
+# decode the bytes as UTF-8. That only works when the server kept every byte.
+# If it substituted U+FFFD, the letters are gone and the text cannot be
+# rebuilt, so the fetch is refused instead.
+_GERESH = '׳'
+_REPLACEMENT_CHAR = '�'
+
+
+def _hebrew_letters(text):
+    return sum(1 for ch in text if 'א' <= ch <= 'ת')
 
 
 def _looks_garbled(text):
-    if _REPLACEMENT_CHAR in text:
-        return True
-    letters = sum(1 for ch in text if '\u05d0' <= ch <= '\u05ea')
-    return text.count(_GERESH) > letters
+    return _REPLACEMENT_CHAR in text or text.count(_GERESH) > _hebrew_letters(text)
 
 
-def _refuse_garbled(data, source):
-    """Fail the fetch when any title or summary in it is not readable Hebrew.
+def _unmangle(text):
+    """Reverse a UTF-8-read-as-Windows-1255 garbling, or return None."""
+    out = bytearray()
+    for ch in text:
+        if '\x80' <= ch <= '\x9f':
+            out.append(ord(ch))
+            continue
+        try:
+            out += ch.encode('cp1255')
+        except UnicodeEncodeError:
+            return None
+    try:
+        fixed = out.decode('utf-8')
+    except UnicodeDecodeError:
+        return None
+    return None if _looks_garbled(fixed) else fixed
 
-    Text that arrives garbled, whether the API sent it that way or it was
-    decoded wrongly here, matches nothing in the state DB, so every row in the
-    fetch window would be stored and posted to Jira again under a broken
-    title. Refusing the whole run instead leaves the DB and Jira untouched and
-    reports the reason in the run_summary, which fires the failure alert.
+
+def _repair_or_refuse(page, source):
+    """Repair garbled titles and summaries in place, or fail the fetch.
+
+    Garbled text matches nothing in the state DB, so letting it through stores
+    and posts every row in the fetch window again under a broken title. When a
+    field cannot be repaired the whole run fails before anything is stored or
+    posted, and the run_summary carries the reason. Nothing is lost by that:
+    the next run reads the same window again.
     """
-    garbled = []
-    for result in data.get('Results', []):
-        item = result.get('Data', {})
-        texts = [item.get('DocSummary', {}).get('DescriptionHtmlString') or '']
-        texts += [doc.get('DisplayName') or '' for doc in item.get('Document', [])]
-        if any(_looks_garbled(text) for text in texts):
-            garbled.append(str(item.get('BookletNum', '?')))
-    if garbled:
+    repaired, lost = set(), set()
+    for result in page.get('Results') or []:
+        item = result.get('Data') or {}
+        number = str(item.get('BookletNum', '?'))
+        fields = [(item.get('DocSummary') or {}, 'DescriptionHtmlString')]
+        fields += [(doc, 'DisplayName') for doc in item.get('Document') or []]
+        for holder, key in fields:
+            text = holder.get(key)
+            if not text or not _looks_garbled(text):
+                continue
+            fixed = _unmangle(text)
+            if fixed is None:
+                lost.add(number)
+            else:
+                holder[key] = fixed
+                repaired.add(number)
+    if repaired:
+        logger.warning(f'{source}: repaired garbled Hebrew (UTF-8 read as Windows-1255) '
+                       f'in booklet(s) {", ".join(sorted(repaired))}')
+    if lost:
         raise RuntimeError(
-            f'{source}: the API returned garbled Hebrew text (wrong character '
-            f'encoding) for booklet(s) {", ".join(garbled)}; refusing to store '
-            f'or post anything from this run')
+            f'{source}: the API returned garbled Hebrew text that cannot be '
+            f'repaired for booklet(s) {", ".join(sorted(lost))}; refusing to '
+            f'store or post anything from this run')

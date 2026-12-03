@@ -11,7 +11,9 @@ API retry budget. This file adds what the README does not say.
 notifications):
 
 1. `scraper.get_html()` POSTs to the Ministry of Justice Reshumot search API
-   and returns the raw JSON (up to 500 entries per type).
+   and returns the raw JSON. The API gives 20 results per call and at most
+   200 per type, so it pages back with `skip` until it passes the type's
+   anchor minus `--lookback`. That is why the anchors are read before the fetch.
 2. `cleaner.clean_data()` turns each API result into one or more row dicts.
 3. `main.py` de-duplicates the batch, drops rows already in the DB or older
    than the anchor window, and inserts the rest (`database.Database`).

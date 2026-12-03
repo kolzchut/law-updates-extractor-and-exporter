@@ -13,7 +13,6 @@ from logsetup import configure_logging
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_FETCH_LIMIT = 500
 DEFAULT_LOOKBACK = 50
 
 
@@ -166,37 +165,6 @@ def _run(args):
             )
             return 1 if jira_api.had_errors else 0
 
-    laws_dict = get_html('laws', DEFAULT_FETCH_LIMIT)
-    takanot_dict = get_html('takanot', DEFAULT_FETCH_LIMIT)
-    notifications_dict = get_html('notifications', DEFAULT_FETCH_LIMIT)
-
-    logger.debug(f'API returned: {len(laws_dict["Results"])} laws, '
-                 f'{len(takanot_dict["Results"])} regulations, '
-                 f'{len(notifications_dict["Results"])} notifications')
-
-    laws = list(clean_data(laws_dict, 'law'))
-    takanot = list(clean_data(takanot_dict, 'takana'))
-    notifications = list(clean_data(notifications_dict, 'notification'))
-
-    logger.debug(f'after clean_data: {len(laws)} law entries, '
-                 f'{len(takanot)} regulation entries, '
-                 f'{len(notifications)} notification entries')
-
-    # Deduplicate within each batch: the API can return the same entry twice.
-    # Key by (booklet_number, display_name) so different laws within the same
-    # booklet are kept as separate entries.
-    def dedup(items):
-        seen = {}
-        for item in items:
-            seen[(item['booklet_number'], item['display_name'])] = item
-        return list(seen.values())
-
-    laws = dedup(laws)
-    takanot = dedup(takanot)
-    notifications = dedup(notifications)
-
-    logger.debug(f'after dedup: {len(laws)} laws, {len(takanot)} regulations, {len(notifications)} notifications')
-
     with database.Database() as db:
 
         if args.last_law:
@@ -213,6 +181,45 @@ def _run(args):
             last_notification = db.get_notification(args.last_notification)
         else:
             last_notification = db.get_last_notification()
+
+        # Page back until the oldest number each type can still accept, which is
+        # its anchor minus the lookback; with no anchor, read every page.
+        def stop_below(anchor):
+            try:
+                return int(anchor['booklet_number']) - args.lookback if anchor else None
+            except (TypeError, ValueError):
+                return None
+
+        laws_dict = get_html('laws', stop_below(last_law))
+        takanot_dict = get_html('takanot', stop_below(last_takana))
+        notifications_dict = get_html('notifications', stop_below(last_notification))
+
+        logger.debug(f'API returned: {len(laws_dict["Results"])} laws, '
+                     f'{len(takanot_dict["Results"])} regulations, '
+                     f'{len(notifications_dict["Results"])} notifications')
+
+        laws = list(clean_data(laws_dict, 'law'))
+        takanot = list(clean_data(takanot_dict, 'takana'))
+        notifications = list(clean_data(notifications_dict, 'notification'))
+
+        logger.debug(f'after clean_data: {len(laws)} law entries, '
+                     f'{len(takanot)} regulation entries, '
+                     f'{len(notifications)} notification entries')
+
+        # Deduplicate within each batch: the API can return the same entry twice.
+        # Key by (booklet_number, display_name) so different laws within the same
+        # booklet are kept as separate entries.
+        def dedup(items):
+            seen = {}
+            for item in items:
+                seen[(item['booklet_number'], item['display_name'])] = item
+            return list(seen.values())
+
+        laws = dedup(laws)
+        takanot = dedup(takanot)
+        notifications = dedup(notifications)
+
+        logger.debug(f'after dedup: {len(laws)} laws, {len(takanot)} regulations, {len(notifications)} notifications')
 
         existing_law_entries = db.get_all_law_entries()
         existing_takana_entries = db.get_all_takana_entries()
