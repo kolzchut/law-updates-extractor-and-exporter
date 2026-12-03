@@ -1,3 +1,4 @@
+import json
 import logging
 
 import requests
@@ -86,7 +87,9 @@ def get_html(source, limit=10, skip=0):
     res = _session.post(url, json=data, headers=headers, timeout=_TIMEOUT)
 
     if res.status_code == 200:
-        return res.json()
+        data = _parse_body(res, source)
+        _refuse_garbled(data, source)
+        return data
     logger.error(f"We didn't get 200 from {source}, we got {res.status_code}")
     # A plain Exception, not SystemExit: SystemExit derives from BaseException,
     # so main()'s `except Exception` would not catch it and the run would end
@@ -94,3 +97,60 @@ def get_html(source, limit=10, skip=0):
     # report. That mattered little while this branch was near-unreachable, but
     # retries now route every persistent 429/502/503/504 straight through it.
     raise RuntimeError(f'We got {res.status_code} from {source}')
+
+
+def _parse_body(res, source):
+    """Parse the response body as JSON, ignoring the charset the header names.
+
+    ``res.json()`` decodes with whatever charset the Content-Type header
+    declares. JSON is UTF-8 on the wire (RFC 8259), and the feed is Hebrew, so
+    a wrong charset there turns every title into mojibake: on 2026-12-02 the
+    run read UTF-8 Hebrew as Windows-1255 and posted 180 issues with garbled
+    titles. ``json.loads`` on the raw bytes detects UTF-8/16/32 itself and
+    never consults the header.
+    """
+    content_type = res.headers.get('Content-Type', '')
+    if 'charset' in content_type.lower() and 'utf-8' not in content_type.lower():
+        logger.warning(f'{source}: the API declared {content_type!r}; '
+                       f'decoding the body as UTF-8 regardless')
+    return json.loads(res.content)
+
+
+# U+05F3 HEBREW PUNCTUATION GERESH is what byte 0xD7, the lead byte of every
+# UTF-8 Hebrew letter, becomes when UTF-8 is read as Windows-1255. Mojibake of
+# Hebrew therefore has one geresh per letter and almost no real letters, while
+# genuine text has many letters and at most a few gereshes. U+FFFD is what the
+# bytes Windows-1255 leaves undefined become (the second byte of א, ל, ם, מ
+# and ן among them), and it never appears in a genuine title.
+_GERESH = '\u05f3'
+_REPLACEMENT_CHAR = '\ufffd'
+
+
+def _looks_garbled(text):
+    if _REPLACEMENT_CHAR in text:
+        return True
+    letters = sum(1 for ch in text if '\u05d0' <= ch <= '\u05ea')
+    return text.count(_GERESH) > letters
+
+
+def _refuse_garbled(data, source):
+    """Fail the fetch when any title or summary in it is not readable Hebrew.
+
+    Text that arrives garbled, whether the API sent it that way or it was
+    decoded wrongly here, matches nothing in the state DB, so every row in the
+    fetch window would be stored and posted to Jira again under a broken
+    title. Refusing the whole run instead leaves the DB and Jira untouched and
+    reports the reason in the run_summary, which fires the failure alert.
+    """
+    garbled = []
+    for result in data.get('Results', []):
+        item = result.get('Data', {})
+        texts = [item.get('DocSummary', {}).get('DescriptionHtmlString') or '']
+        texts += [doc.get('DisplayName') or '' for doc in item.get('Document', [])]
+        if any(_looks_garbled(text) for text in texts):
+            garbled.append(str(item.get('BookletNum', '?')))
+    if garbled:
+        raise RuntimeError(
+            f'{source}: the API returned garbled Hebrew text (wrong character '
+            f'encoding) for booklet(s) {", ".join(garbled)}; refusing to store '
+            f'or post anything from this run')

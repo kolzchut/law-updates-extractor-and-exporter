@@ -73,3 +73,11 @@ with `replicaRetryLimit: 0` — do not add whole-job retries on top.
 
 A genuine outage still fails the run and fires the alert; the retries only
 absorb faults that clear within the backoff budget.
+## Garbled Hebrew is refused, not posted
+`get_html()` parses the response bytes as UTF-8 whatever charset the
+Content-Type header declares, and then checks every booklet's title and
+summary. If any of them is mojibake (Hebrew read in the wrong encoding), the
+run fails before it stores or posts anything, and the run_summary carries the
+reason. Garbled text matches nothing in the state DB, so letting it through
+re-posts every row in the fetch window: on 2026-12-02 that made 180 duplicate
+Jira issues with unreadable titles.
