@@ -62,10 +62,11 @@ The Ministry of Justice API drops connections periodically, so `get_html()`
 retries each fetch up to 5 times with exponential backoff before giving up.
 Retries cover refused/reset connections and 429/502/503/504 responses.
 
-Budget: backoff adds up to ~60s per fetch, and each of the 6 attempts also
-carries a `(10s connect, 30s read)` timeout, so a pathological fetch can reach
-~300s and a full run ~900s — against the deployment's 1800s replica timeout.
-A healthy fetch takes 1-4s.
+Budget: backoff adds up to ~60s per request, and each of the 6 attempts also
+carries a `(10s connect, 30s read)` timeout, so a pathological request can
+reach ~300s. A fetch pages through the feed (see below), usually 1 to 3
+requests per type, and the first request that exhausts its retries ends the
+run. A healthy request takes 1-4s.
 
 This is deliberately limited to the read-only fetch. The scraper is **not**
 idempotent against partial Jira posts, which is why the deployment runs the job
@@ -73,3 +74,22 @@ with `replicaRetryLimit: 0` — do not add whole-job retries on top.
 
 A genuine outage still fails the run and fires the alert; the retries only
 absorb faults that clear within the backoff budget.
+
+## Paging
+The search API returns at most 20 results per call, whatever `limit` asks
+for, and nothing past `skip=200` (observed 2026-12-03). `get_html()` therefore
+reads pages newest first until it reaches a booklet below the type's anchor
+minus `--lookback`, the feed ends, or 10 pages are read. A type with no anchor
+reads all 10. If the cap stops it short of the lookback window, it logs a
+warning, because those booklets cannot be reached by any later run either.
+
+## Garbled Hebrew is repaired, or refused
+`get_html()` parses the response bytes as UTF-8, whatever charset the
+Content-Type header declares. If a title or summary is still mojibake (UTF-8
+Hebrew that the server read as Windows-1255), it reverses that garbling. When
+it cannot, because the server put U+FFFD where letters were, the run fails
+before it stores or posts anything, and the run_summary carries the reason.
+The next run reads the same window again, so nothing is lost. Garbled text
+matches nothing in the state DB, so letting it through would re-post every row
+in the fetch window: on 2026-12-02 that made 180 duplicate Jira issues with
+unreadable titles.
