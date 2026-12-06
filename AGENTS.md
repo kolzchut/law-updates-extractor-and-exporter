@@ -54,9 +54,12 @@ a release ships. The state DB is not committed here (see README).
   per row with `update_jira_key_by_id()`. `update_jira_key(booklet_number,
   booklet_type, ...)` writes every row of the booklet, so it is only a
   fallback.
-- The anchor per type is the **last inserted** row (`ORDER BY id DESC`), not
-  the highest booklet number. A fetched row is accepted when it is not already
-  stored and its number is at least `anchor - lookback`.
+- The anchor per type is the row with the **highest booklet number**, not
+  the last inserted one. It was the last inserted until paging arrived. A run
+  that only back-fills inserts rows below the top, and anchoring on those
+  would walk each later run's window further back. A fetched row is accepted
+  when it is not already stored and its number is at least
+  `anchor - lookback`.
 
 ## CLI behaviour the README doesn't cover
 

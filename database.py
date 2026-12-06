@@ -88,9 +88,15 @@ class Database:
         return self.insert_item(self.booklet_types['notification'], notification)
 
     def get_last_of_type(self, item_type):
+        # The anchor is the highest stored booklet number, not the row inserted
+        # last. A run that only back-fills older booklets inserts rows below the
+        # top; anchoring on those would lower the next run's window, and since
+        # fetches page back to anchor - lookback, each such run would reach
+        # further back than the one before.
         with self.conn:
             return self.conn.execute(f'''SELECT id, file_name, booklet_number, booklet_creation_date
-            FROM booklet WHERE booklet_type = {item_type} ORDER BY id DESC LIMIT 1''').fetchone()
+            FROM booklet WHERE booklet_type = {item_type}
+            ORDER BY CAST(booklet_number AS INTEGER) DESC, id DESC LIMIT 1''').fetchone()
 
     def get_last_law(self):
         return self.get_last_of_type(self.booklet_types['law'])

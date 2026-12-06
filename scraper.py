@@ -157,6 +157,13 @@ def _fetch_page(source, skip):
 
     if res.status_code == 200:
         page = _parse_body(res, source)
+        # A 200 whose body is not a result list (an error envelope, say) must
+        # fail the run. Read as an empty page it would end the feed, and the
+        # run would report status=ok with nothing new, which no alert reads as
+        # a failure until the feed-freshness check days later.
+        if not isinstance(page, dict) or not isinstance(page.get('Results'), list):
+            shape = sorted(page) if isinstance(page, dict) else type(page).__name__
+            raise RuntimeError(f'{source}: the API answered 200 without a Results list ({shape})')
         _repair_or_refuse(page, source)
         return page
     logger.error(f"We didn't get 200 from {source}, we got {res.status_code}")
@@ -175,7 +182,7 @@ def _parse_body(res, source):
     declares. JSON is UTF-8 on the wire (RFC 8259), and the feed is Hebrew, so
     a wrong charset there turns every title into mojibake. Read that way, the
     text is also lossy: Windows-1255 has no character for some UTF-8 bytes
-    (the second byte of א, ל, ם, מ and ן among them), and requests puts U+FFFD
+    (the second byte of א, ך, ל, ם, מ and ן among them), and requests puts U+FFFD
     in their place. That is exactly what the 2026-12-02 run posted to Jira.
     ``json.loads`` on the raw bytes detects UTF-8/16/32 itself and never
     consults the header, so this case is repaired before it can happen.
