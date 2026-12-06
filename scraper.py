@@ -1,5 +1,6 @@
 import json
 import logging
+import time
 
 import requests
 import urllib3
@@ -39,9 +40,10 @@ _RETRY = Retry(
     # retry, then doubles from backoff_factor * 2) — 60s of backoff per fetch.
     #
     # Backoff is only part of the worst case: each of the 6 attempts can also
-    # burn its full timeout, so a fetch can take 6 * (10 + 30) + 60 = ~300s,
-    # and a run ~900s across the three fetches. That still leaves half of the
-    # job's 1800s replica timeout for the Jira posting that follows.
+    # burn its full timeout, so one request can take 6 * (10 + 30) + 60 =
+    # ~300s. A run pages (see PAGE_SIZE), about 9 requests normally and up to
+    # 30 with no anchor, so the per-request worst case no longer bounds the
+    # run. FETCH_BUDGET_SECONDS does: see there.
     backoff_factor=2,
     raise_on_status=False,
 )
@@ -57,7 +59,7 @@ _session.mount('http://', _adapter)
 # replica timeout kills it — and a request that never returns never triggers a
 # retry either, which would defeat the whole point.
 #
-# The read budget is deliberately tight: a full 500-item fetch measures 1-4s
+# The read budget is deliberately tight: a 20-result page measures 1-4s
 # against the live API, so 30s is ~10x headroom. Keeping it low matters because
 # the timeout is per attempt and there are 6 of them — a generous value
 # multiplies into the run's worst case (see the retry budget above).
@@ -79,6 +81,16 @@ _HEADERS = {'x-client-id': '149a5bad-edde-49a6-9fb9-188bd17d4788'}
 PAGE_SIZE = 20
 MAX_PAGES = 10
 
+# The whole fetch phase, all pages of all three types, must finish inside the
+# job's 1800s replica timeout with room for the Jira posting after it. A
+# replica killed by that timeout leaves no run_summary, so the failure alert
+# would have no reason to report. No new page is requested once this much time
+# has passed since the run's first request; the run fails with status=error
+# instead. One request already in flight can still take ~300s (see _RETRY), so
+# the fetch phase ends by ~1200s at the latest.
+FETCH_BUDGET_SECONDS = 900
+_fetch_started = None
+
 
 def get_html(source, stop_below=None):
     """Fetch the newest booklets of one type, paging back as far as needed.
@@ -88,10 +100,19 @@ def get_html(source, stop_below=None):
     no more results, or MAX_PAGES is reached. With no `stop_below`, every page
     is read. Returns the API's shape, {'Results': [...]}, newest first.
     """
+    global _fetch_started
+    if _fetch_started is None:
+        _fetch_started = time.monotonic()
+
     results = []
     pages = 0
     reached = stop_below is None
     while pages < MAX_PAGES:
+        elapsed = time.monotonic() - _fetch_started
+        if elapsed > FETCH_BUDGET_SECONDS:
+            raise RuntimeError(
+                f'{source}: fetching took {elapsed:.0f}s, over the {FETCH_BUDGET_SECONDS}s '
+                f'budget; giving up before the replica timeout does')
         page = _fetch_page(source, skip=pages * PAGE_SIZE)
         pages += 1
         batch = page.get('Results') or []
@@ -99,8 +120,10 @@ def get_html(source, stop_below=None):
         if batch and stop_below is not None and min(_booklet_num(r) for r in batch) < stop_below:
             reached = True
             break
-        total = page.get('TotalResults')
-        if not batch or (isinstance(total, int) and pages * PAGE_SIZE >= total):
+        # The feed has ended only when a page comes back short. TotalResults
+        # cannot say so: the API reports 200, its own ceiling, however many
+        # booklets exist, so a full 10th page means "capped", not "the end".
+        if len(batch) < PAGE_SIZE:
             reached = True
             break
 
@@ -168,7 +191,9 @@ def _parse_body(res, source):
 # Windows-1255 and re-encoded. Every Hebrew letter's lead byte, 0xD7, then
 # shows up as U+05F3 HEBREW PUNCTUATION GERESH, so garbled Hebrew has a geresh
 # per letter and almost no real letters. Genuine text has many letters and at
-# most a few gereshes.
+# most a few gereshes. That ratio alone decides it: a stray U+FFFD in otherwise
+# genuine Hebrew is an upstream typo, not an encoding fault, and refusing it
+# would fail every run until that booklet left the window.
 #
 # ftfy, the usual mojibake fixer, has no Windows-1255 codec, so the reversal is
 # done here: map each character back to its Windows-1255 byte (a C1 control
@@ -176,16 +201,15 @@ def _parse_body(res, source):
 # decode the bytes as UTF-8. That only works when the server kept every byte.
 # If it substituted U+FFFD, the letters are gone and the text cannot be
 # rebuilt, so the fetch is refused instead.
-_GERESH = '׳'
-_REPLACEMENT_CHAR = '�'
+_GERESH = '\u05f3'
 
 
 def _hebrew_letters(text):
-    return sum(1 for ch in text if 'א' <= ch <= 'ת')
+    return sum(1 for ch in text if '\u05d0' <= ch <= '\u05ea')
 
 
 def _looks_garbled(text):
-    return _REPLACEMENT_CHAR in text or text.count(_GERESH) > _hebrew_letters(text)
+    return text.count(_GERESH) > _hebrew_letters(text)
 
 
 def _unmangle(text):
